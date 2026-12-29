@@ -1,0 +1,6 @@
+{
+  "name": "VidyaBridge",
+  "description": "Voice agent platform for English-medium learners with automatic 3-day absence parent calls, headmaster escalation, and interactive spoken lesson tutoring.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
