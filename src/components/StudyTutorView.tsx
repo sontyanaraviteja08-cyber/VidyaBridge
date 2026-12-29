@@ -12,6 +12,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { HOME_LANGUAGES, LESSON_LIBRARY, STUDY_MODES } from '../data/seedData';
 import { fetchTtsAudioUrl, formatTimeNow } from '../lib/audioClient';
 import type { CompletedStudyLog, LessonItem, TutorExplanation, TutorMessage } from '../types';
+import { LiveVoiceTutor } from './LiveVoiceTutor';
 import { VoiceButton } from './VoiceButton';
 
 interface StudyTutorViewProps {
@@ -353,6 +354,14 @@ export function StudyTutorView({ initialLessonId, onLogStudySession }: StudyTuto
 
         {/* Right Zone: Active Voice Stage & Structured Learning Deck */}
         <section className="lg:col-span-8 space-y-6">
+          <LiveVoiceTutor
+            lessonTitle={customTopic.trim() || selectedLesson.title}
+            subject={customTopic.trim() ? 'School Lesson' : selectedLesson.subject}
+            grade={selectedLesson.grade}
+            homeLanguage={homeLanguage}
+            onLanguageChange={setHomeLanguage}
+          />
+
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1">

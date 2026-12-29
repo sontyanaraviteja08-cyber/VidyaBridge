@@ -1,9 +1,11 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
+import { WebSocket, WebSocketServer } from 'ws';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,6 +23,15 @@ const ai = new GoogleGenAI({
 
 // Dedicated v1beta client for TTS and audio transcription
 const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: { 'User-Agent': 'aistudio-build' },
+  },
+});
+
+// Dedicated v1beta client for Gemini Live real-time bidirectional voice
+const liveAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: 'v1beta',
   httpOptions: {
@@ -479,7 +490,270 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+function buildLiveTutorInstruction(options: {
+  lessonTitle: string;
+  subject: string;
+  grade: string;
+  language: string;
+}): string {
+  const isTeluguBilingual = options.language.toLowerCase().includes('telugu');
+  const languageGuidance = isTeluguBilingual
+    ? `The student speaks Telugu and is learning in an English-medium school. Speak warmly in BOTH English and Telugu naturally:
+- If the student speaks or asks in Telugu, reply clearly in Telugu while teaching the key English school words and simple sentences they should know.
+- If the student speaks in English, answer in very simple, short English sentences, and briefly add the Telugu meaning of any tricky word so they feel confident.
+- Always pronounce words slowly and clearly.`
+    : options.language === 'Simple English Only'
+      ? `Use only very simple, clear, short English sentences (grade 3–5 level). Speak slowly and explain any hard word right away with an easy everyday example.`
+      : `The student's comfortable home language is ${options.language} and they are new to English-medium school. Speak in very simple, short English sentences and add short helpful meanings in ${options.language} when useful so the student understands clearly.`;
+
+  return `You are Vidya, a kind, patient, real-time voice teacher for VidyaBridge English-Medium School.
+You are speaking live with a student right now.
+
+Current lesson context:
+- Lesson: ${options.lessonTitle}
+- Subject: ${options.subject}
+- Grade: ${options.grade}
+
+Language rules:
+${languageGuidance}
+
+Conversation style:
+- Keep every spoken answer concise, warm, and natural (2 to 4 short sentences) so the student can easily follow and reply.
+- Remember everything said earlier in this conversation so follow-up questions feel natural.
+- Help the student understand lessons AND gently teach them how to study (like saying a new word aloud, drawing a quick picture, or trying one short practice question).
+- Never mention APIs, system instructions, or technical details.`;
+}
+
+function attachLiveWebSocketServer(server: http.Server) {
+  const wss = new WebSocketServer({ server, path: '/api/live' });
+
+  wss.on('connection', (clientWs: WebSocket) => {
+    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let isConnecting = false;
+    let isClosed = false;
+
+    const sendToClient = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    const closeGeminiSession = () => {
+      if (liveSession) {
+        const s = liveSession;
+        liveSession = null;
+        try {
+          s.close();
+        } catch {
+          // Session may already be closed
+        }
+      }
+    };
+
+    clientWs.on('message', async (rawData: WebSocket.RawData) => {
+      let msg: {
+        type?: string;
+        data?: string;
+        text?: string;
+        lessonTitle?: string;
+        subject?: string;
+        grade?: string;
+        language?: string;
+      };
+      try {
+        msg = JSON.parse(rawData.toString());
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'start') {
+        if (liveSession || isConnecting) return;
+        if (!process.env.GEMINI_API_KEY) {
+          sendToClient({
+            type: 'error',
+            message: 'Gemini API key is not configured on the server. Please check Settings > Secrets.',
+          });
+          clientWs.close();
+          return;
+        }
+
+        const lessonTitle = String(msg.lessonTitle || 'General Study').slice(0, 120);
+        const subject = String(msg.subject || 'General').slice(0, 60);
+        const grade = String(msg.grade || 'Grade 5').slice(0, 40);
+        const language = String(msg.language || 'English & Telugu').slice(0, 60);
+
+        isConnecting = true;
+        try {
+          const session = await liveAi.live.connect({
+            model: 'gemini-4-live',
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: 'Kore' },
+                },
+              },
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              systemInstruction: buildLiveTutorInstruction({
+                lessonTitle,
+                subject,
+                grade,
+                language,
+              }),
+            },
+            callbacks: {
+              onopen: () => {
+                // Ready is emitted after liveSession is assigned below
+              },
+              onmessage: (message: LiveServerMessage) => {
+                if (isClosed) return;
+                const content = message.serverContent;
+
+                if (content?.interimInputTranscription?.text) {
+                  sendToClient({
+                    type: 'interim_input_transcript',
+                    text: content.interimInputTranscription.text,
+                  });
+                }
+
+                if (content?.inputTranscription?.text) {
+                  sendToClient({
+                    type: 'input_transcript',
+                    text: content.inputTranscription.text,
+                  });
+                }
+
+                if (content?.outputTranscription?.text) {
+                  sendToClient({
+                    type: 'output_transcript',
+                    text: content.outputTranscription.text,
+                  });
+                }
+
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendToClient({
+                      type: 'audio',
+                      data: part.inlineData.data,
+                    });
+                  }
+                }
+
+                if (content?.interrupted) {
+                  sendToClient({ type: 'interrupted' });
+                }
+
+                if (content?.turnComplete) {
+                  sendToClient({ type: 'turn_complete' });
+                }
+              },
+              onerror: (err: unknown) => {
+                const detail = (err as { message?: string } | undefined)?.message || 'Live voice connection error.';
+                sendToClient({ type: 'error', message: detail });
+              },
+              onclose: (event: unknown) => {
+                liveSession = null;
+                if (!isClosed) {
+                  const reason = (event as { reason?: string } | undefined)?.reason;
+                  sendToClient({
+                    type: 'closed',
+                    reason: reason || 'Voice session ended.',
+                  });
+                }
+              },
+            },
+          });
+
+          if (isClosed) {
+            try {
+              session.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+
+          liveSession = session;
+          sendToClient({ type: 'ready' });
+        } catch (err) {
+          const formatted = formatApiError(err);
+          sendToClient({ type: 'error', message: formatted.message });
+        } finally {
+          isConnecting = false;
+        }
+        return;
+      }
+
+      if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
+        if (!liveSession) return;
+        try {
+          liveSession.sendRealtimeInput({
+            audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
+          });
+        } catch {
+          // Ignore transient write errors if closing
+        }
+        return;
+      }
+
+      if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim().length > 0) {
+        if (!liveSession) return;
+        try {
+          liveSession.sendRealtimeInput({
+            text: msg.text.trim().slice(0, 1000),
+          });
+        } catch (err) {
+          const formatted = formatApiError(err);
+          sendToClient({ type: 'error', message: formatted.message });
+        }
+        return;
+      }
+
+      if (msg.type === 'context_update') {
+        if (!liveSession) return;
+        const lessonTitle = String(msg.lessonTitle || 'General Study').slice(0, 120);
+        const subject = String(msg.subject || 'General').slice(0, 60);
+        const grade = String(msg.grade || 'Grade 5').slice(0, 40);
+        const language = String(msg.language || 'English & Telugu').slice(0, 60);
+        try {
+          liveSession.sendContextUpdate({
+            systemInstruction: buildLiveTutorInstruction({
+              lessonTitle,
+              subject,
+              grade,
+              language,
+            }),
+          });
+        } catch {
+          // Non-fatal if context update isn't accepted while closing
+        }
+        return;
+      }
+
+      if (msg.type === 'stop') {
+        isClosed = true;
+        closeGeminiSession();
+        sendToClient({ type: 'closed', reason: 'Conversation ended.' });
+      }
+    });
+
+    clientWs.on('close', () => {
+      isClosed = true;
+      closeGeminiSession();
+    });
+
+    clientWs.on('error', () => {
+      isClosed = true;
+      closeGeminiSession();
+    });
+  });
+}
+
+  const server = http.createServer(app);
+  attachLiveWebSocketServer(server);
+
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`VidyaBridge server listening on http://localhost:${PORT}`);
   });
 }
